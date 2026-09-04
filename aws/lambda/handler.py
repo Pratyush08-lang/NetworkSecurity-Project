@@ -41,6 +41,17 @@ FEEDBACK_PATHS = {"/feedback", "/api/v1/feedback"}
 VERSION_PATHS = {"/api/v1/model/version"}
 HEALTH_PATHS = {"/health"}
 
+TRUSTED_RESPONSE = {
+    "result": 1,
+    "label": "legitimate",
+    "confidence": 1.0,
+    "phishing_probability": 0.0,
+    "risk": "low",
+    "tier": "trusted",
+    "trusted": True,
+    "features": {},
+}
+
 
 def _log_event(event: str, **fields: Any) -> None:
     record = {"event": event, "request_id": _REQUEST_ID}
@@ -64,6 +75,14 @@ def _runtime():
         store = S3ModelStore(bucket=bucket)
         _RUNTIME = ScorerRuntime(store)
         _log_event("runtime_initialized", bucket=bucket, cold_start=_COLD_START)
+
+        try:
+            from networksecurity.database import trusted_cache
+            trusted_cache.ensure_index()
+            _log_event("trusted_cache_index_ready")
+        except Exception:
+            _log_event("trusted_cache_index_failed")
+
     return _RUNTIME
 
 
@@ -124,6 +143,24 @@ def _validate_urls(raw) -> List[str]:
     return cleaned
 
 
+def _client_ip(event: Dict) -> Optional[str]:
+    """Extract the client IP from the API Gateway HTTP API event."""
+    try:
+        return event["requestContext"]["http"]["sourceIp"]
+    except (KeyError, TypeError):
+        return None
+
+
+def _is_trusted(ip: str, url: str) -> bool:
+    """Check the trusted cache (Redis primary, MongoDB backup)."""
+    try:
+        from networksecurity.database import trusted_cache
+        return trusted_cache.is_trusted(ip, url)
+    except Exception:
+        logger.debug("trusted cache check failed", exc_info=True)
+        return False
+
+
 # ---------------------------------------------------------------- inference
 def _handle_analyze(event: Dict) -> Dict:
     start = time.perf_counter()
@@ -132,6 +169,21 @@ def _handle_analyze(event: Dict) -> Dict:
         raw = body.get("url", body.get("urls"))
         urls = _validate_urls(raw)
         single = isinstance(raw, str)
+        client_ip = _client_ip(event)
+
+        # --- trusted-cache shortcut (single URL only) --------------------
+        if single and client_ip and _is_trusted(client_ip, urls[0]):
+            result = {**TRUSTED_RESPONSE, "url": urls[0], "model_version": None}
+            duration_ms = round((time.perf_counter() - start) * 1000, 2)
+            _log_event(
+                "trusted_cache_hit",
+                count=1,
+                url=urls[0],
+                ip=client_ip,
+                duration_ms=duration_ms,
+            )
+            return _ok(result)
+
         scorer, version = _runtime().get()
         if single:
             result = scorer.score(urls[0])
@@ -225,11 +277,32 @@ def _handle_feedback(event: Dict) -> Dict:
     try:
         doc_id = feedback_repository.save_feedback(doc)
         _log_event("feedback_saved", source="mongo", doc_id=doc_id)
-        return _ok({"ok": True, "recorded": doc["timestamp"], "source": "mongo", "id": doc_id})
+        result = {"ok": True, "recorded": doc["timestamp"], "source": "mongo", "id": doc_id}
     except Exception:
         logger.warning("mongo feedback save failed - dropping (best-effort)", exc_info=True)
         _log_event("feedback_dropped", source="none")
-        return _ok({"ok": True, "recorded": doc["timestamp"], "source": "dropped"})
+        result = {"ok": True, "recorded": doc["timestamp"], "source": "dropped"}
+
+    # --- trusted-cache: when user says "wrong" on medium/high risk --------
+    feedback_type = body.get("feedback", "")
+    verdict_risk = body.get("verdict", "")
+    client_ip = _client_ip(event)
+    if (
+        feedback_type == "wrong"
+        and verdict_risk in ("medium", "high")
+        and client_ip
+    ):
+        try:
+            from networksecurity.database import trusted_cache
+
+            trusted_cache.mark_trusted(client_ip, url)
+            _log_event("trusted_cache_written", ip=client_ip, url=url)
+            result["trusted_cached"] = True
+        except Exception:
+            logger.warning("trusted cache write failed", exc_info=True)
+            result["trusted_cached"] = False
+
+    return _ok(result)
 
 
 # ------------------------------------------------------------------- entry

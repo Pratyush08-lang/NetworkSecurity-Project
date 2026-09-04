@@ -39,8 +39,158 @@ Parameters:
     Default: 30
     MinValue: 3
     MaxValue: 900
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for the dedicated VPC (ElastiCache + Lambda).
+  TrustedCacheInstanceType:
+    Type: String
+    Default: cache.t3.small
+    AllowedValues:
+      - cache.t3.micro
+      - cache.t3.small
+      - cache.t3.medium
+    Description: ElastiCache Redis node type for the trusted-URL cache.
 
 Resources:
+  # --------------------------------------------------------- VPC + networking
+  CacheVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "phishguard-cache-vpc-${Environment}"
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CacheVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 1, 8]]
+      MapPublicIpOnLaunch: true
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CacheVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 1, 8]]
+      MapPublicIpOnLaunch: true
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CacheVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 1, 8]]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref CacheVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 1, 8]]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref CacheVpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref CacheVpc
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow Lambda outbound to Redis, HTTPS, DNS
+      VpcId: !Ref CacheVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: !Ref VpcCidr
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Inbound from Lambda on Redis port 6379
+      VpcId: !Ref CacheVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  # --------------------------------------------------- ElastiCache (Redis)
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: !Sub "phishguard-redis-${Environment}"
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  TrustedCacheRedis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupDescription: !Sub "phishguard-trusted-cache-${Environment}"
+      CacheNodeType: !Ref TrustedCacheInstanceType
+      NumCacheClusters: 2
+      AutomaticFailoverEnabled: true
+      MultiAzEnabled: true
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      SecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      Engine: redis
+      EngineVersion: "7.1"
+      Port: 6379
+      SnapshotRetentionLimit: 0
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------- Model Registry S3
   ModelRegistryBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -74,6 +224,7 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
       Policies:
         - PolicyName: ModelRegistryRead
           PolicyDocument:
@@ -102,12 +253,19 @@ Resources:
         ImageUri: !Ref LambdaImageUri
       MemorySize: !Ref LambdaMemoryMb
       Timeout: !Ref LambdaTimeoutSec
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PublicSubnetA
+          - !Ref PublicSubnetB
       Environment:
         Variables:
           PHISHGUARD_MODEL_BUCKET: !Ref BucketName
           PHISHGUARD_MODEL_VERSION: !Ref ModelVersion
           PHISHGUARD_API_KEY: !Ref ApiKey
           MONGODB_URL: !Ref MongodbUrl
+          REDIS_URL: !Sub "redis://${TrustedCacheRedis.PrimaryEndPoint.Address}:6379"
           PHISHGUARD_MODEL_CACHE_DIR: /tmp/phishguard-models
       LoggingConfig:
         LogFormat: JSON
@@ -212,3 +370,9 @@ Outputs:
   ProductionManifestKey:
     Description: Production manifest object key (source of truth for model selection)
     Value: "production/manifest.json"
+  TrustedCacheRedisEndpoint:
+    Description: ElastiCache Redis primary endpoint for the trusted-URL cache
+    Value: !Sub "redis://${TrustedCacheRedis.PrimaryEndPoint.Address}:6379"
+  CacheVpcId:
+    Description: VPC ID shared by Lambda and ElastiCache
+    Value: !Ref CacheVpc

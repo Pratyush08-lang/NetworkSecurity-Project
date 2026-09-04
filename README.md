@@ -7,8 +7,26 @@ then scored by a tiered RandomForest model and returned with a human-friendly
 verdict (`low` / `medium` / `high` risk).
 
 The backend is deployed **serverlessly** on AWS: **API Gateway (HTTP API) →
-AWS Lambda (container image) → private S3 model registry**, with MongoDB only
-for storing user feedback. No EC2, no always-on compute.
+AWS Lambda (container image) → private S3 model registry**, with **MongoDB**
+for storing user feedback and **ElastiCache (Redis)** for per-IP trusted-URL
+caching. No EC2, no always-on compute.
+
+### Trusted-URL cache (per-user override)
+
+When a user is shown a `medium`/`high`-risk verdict but disagrees and marks it
+**"wrong"**, the `(client IP, URL)` pair is stored in a trusted cache. Any
+subsequent request from that IP to that URL **skips model inference** and is
+treated as safe for **6 months**. This lets legitimate sites a user trusts
+bypass the ML model without retraining.
+
+- **Primary lookup**: ElastiCache (Redis) — key `trusted:<sha256(ip:url)>` with
+  a 6-month TTL.
+- **Durable backup**: MongoDB `trusted_cache` collection (TTL index on
+  `expiresAt` auto-deletes expired entries).
+- Lookup order: `Redis → MongoDB → run model`. Redis is back-populated on a
+  MongoDB hit.
+- Cache writes go to **both** Redis and MongoDB on every trust event; failures
+  are best-effort (never fail the request).
 
 ```
 Browser extension
@@ -18,9 +36,11 @@ API Gateway HTTP API
       │
       ▼
 AWS Lambda   (feature extraction + ML inference, model cached in memory)
-      │  IAM: s3:GetObject
-      ▼
-S3 model registry  (immutable model versions + production manifest)
+      │                                        │
+      │  IAM: s3:GetObject                     │ Redis → MongoDB (trusted cache)
+      ▼                                        ▼
+S3 model registry            ElastiCache (Redis) + MongoDB Atlas
+  (immutable versions)              (per-IP trusted-URL cache)
 ```
 
 ## Repository layout
@@ -36,11 +56,11 @@ aws/
     publish_model.py         evaluate candidate vs production, promote on pass
     rollback_model.py        point production back to a previous version
   infrastructure/
-    network-security-stack.yaml   CloudFormation: S3 + Lambda + API Gateway + IAM
+    network-security-stack.yaml   CloudFormation: VPC + S3 + Lambda + API Gateway + ElastiCache + IAM
 networksecurity/
   serving/                   S3 model registry + cold-start bootstrap
   utils/feature_extraction/  real-time feature extractor + scorer
-  database/                  MongoDB feedback repository
+  database/                  MongoDB feedback repository + trusted-URL cache
   constants/                 shared constants
   exception/, logging/       shared plumbing
 extension/, extension-firefox/   Chrome/Edge and Firefox extension clients
@@ -54,11 +74,11 @@ tests/                       offline test suite (S3 / runtime stubbed)
 ## Prerequisites
 
 - An AWS account with permission to manage **CloudFormation, ECR, Lambda,
-  API Gateway, S3, CloudWatch Logs and IAM**.
+  API Gateway, S3, CloudWatch Logs, EC2 (VPC) and IAM**.
 - **Docker** (only for the manual CLI path — the GitHub Actions path builds the
   image in CI).
-- A **MongoDB Atlas** connection string (only `POST /feedback` uses it;
-  inference works without it).
+- A **MongoDB Atlas** connection string (only `POST /feedback` and the trusted
+  cache use it; inference works without it).
 - The repo pushed to GitHub — the CI/CD workflows run from there.
 
 ## Local development
@@ -100,9 +120,10 @@ fine). It:
 2. creates the ECR repository;
 3. builds and pushes the inference image;
 4. deploys the CloudFormation stack, which provisions the **S3 model
-   registry bucket**, the **Lambda function** (image-based), its **IAM role**
-   (least privilege: `s3:GetObject` on `models/*` and `production/*`), and the
-   **HTTP API** with all routes.
+   registry bucket**, the **Lambda function** (image-based, attached to a
+   dedicated VPC), its **IAM role** (least privilege: `s3:GetObject` on
+   `models/*` and `production/*`), the **HTTP API** with all routes, and the
+   **ElastiCache Redis** cluster backing the trusted-URL cache.
 
 The bucket must exist before the model can be packaged — the stack creates it.
 
@@ -163,8 +184,12 @@ Open `extension/options.html` → set **Backend URL** to the `ApiEndpoint` and
 
 1. `aws ecr create-repository --repository-name phishguard-inference-dev`
 2. Build and push the image from `aws/lambda/Dockerfile`.
-3. `aws cloudformation deploy --template-file aws/infrastructure/network-security-stack.yaml --stack-name network-security-inference-dev --capabilities CAPABILITY_NAMED_IAM --parameter-overrides Environment=dev BucketName=networksecurity-model-registry LambdaImageUri=<ecr-image-uri> ModelVersion=v1 MongodbUrl="$MONGODB_URL" ApiKey="$API_KEY"`
+3. `aws cloudformation deploy --template-file aws/infrastructure/network-security-stack.yaml --stack-name network-security-inference-dev --capabilities CAPABILITY_NAMED_IAM --parameter-overrides Environment=dev BucketName=networksecurity-model-registry LambdaImageUri=<ecr-image-uri> ModelVersion=v1 MongodbUrl="$MONGODB_URL" ApiKey="$API_KEY" TrustedCacheInstanceType=cache.t3.micro`
 4. Package + promote the model (steps 3–4 above).
+
+The stack also accepts `VpcCidr` (default `10.0.0.0/16`) and
+`TrustedCacheInstanceType` (default `cache.t3.small`) to size the dedicated VPC
+and ElastiCache Redis node.
 
 ## Model lifecycle (retraining and updates)
 
@@ -206,7 +231,8 @@ credentials are stored in the repository (`.env` is gitignored).
 
 ## Operational notes
 
-- **Costs**: Lambda + HTTP API + S3 + CloudWatch only — no always-on compute.
+- **Costs**: Lambda + HTTP API + S3 + CloudWatch + ElastiCache (Redis) only —
+  no always-on compute (the Redis cache is a small single/multi-node cluster).
 - **Cold starts**: the image bundles scikit-learn/tldextract/bs4 (~1 GB); the
   first request per execution environment is slow. Stack defaults: 1024 MB
   memory, 30 s timeout.
@@ -215,5 +241,8 @@ credentials are stored in the repository (`.env` is gitignored).
   or a WAF rule if you need request throttling.
 - **Feedback**: written to MongoDB; failures are dropped best-effort so they
   never fail a request.
+- **Trusted cache**: `(IP, URL)` pairs marked "wrong" on a medium/high verdict
+  are stored in Redis (6-month TTL) and MongoDB (TTL index) and skip model
+  inference for that user. Cache misses and write failures degrade gracefully.
 - **Logging**: structured JSON to CloudWatch (request ID, model version,
-  duration, cold-start flag).
+  duration, cold-start flag, trusted-cache hits/writes).

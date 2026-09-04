@@ -12,5 +12,6 @@ pymongo[srv]>=4.6
 certifi
 python-dotenv
 boto3
+redis[hiredis]>=5.0
 # dev / test
 pytest

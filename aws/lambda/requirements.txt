@@ -9,3 +9,4 @@ python-whois
 pymongo[srv]>=4.6
 certifi
 python-dotenv
+redis[hiredis]>=5.0

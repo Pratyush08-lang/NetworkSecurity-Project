@@ -3,7 +3,9 @@
 Serverless model-serving infrastructure for the PhishGuard browser-extension
 backend. Inference runs on **AWS Lambda** behind an **API Gateway HTTP API**;
 model artifacts live in a **private S3 registry** with immutable versions and
-an explicit production manifest. No EC2, no Redis, no always-on compute.
+an explicit production manifest. A small **ElastiCache (Redis)** cluster in a
+dedicated VPC backs a per-IP trusted-URL cache (see below). FaaS-only for
+inference — no always-on EC2 compute.
 
 ```
 Browser Extension
@@ -14,11 +16,23 @@ API Gateway HTTP API
         |
         v
 AWS Lambda  (preprocessor + ML inference)
-        |
-        | IAM (s3:GetObject)
-        v
-S3 model registry (immutable versions + production manifest)
+        |                              |
+        | IAM (s3:GetObject)           | Redis -> MongoDB (trusted-URL cache)
+        v                              v
+S3 model registry              ElastiCache (Redis) + MongoDB Atlas
+  (immutable versions +
+   production manifest)
 ```
+
+### Trusted-URL cache
+
+When a user marks a `medium`/`high`-risk verdict **"wrong"** in the extension,
+the `(client IP, URL)` pair is stored in Redis (6-month TTL) and MongoDB
+(`trusted_cache` collection with a TTL index). Subsequent requests from that IP
+to that URL are served straight from the cache — the model is never invoked —
+for **6 months**. Lookups check Redis first, then MongoDB (back-populating
+Redis on a MongoDB hit). Cache misses and write failures degrade gracefully and
+never fail a request.
 
 ## Repository layout
 
@@ -122,9 +136,13 @@ aws cloudformation deploy \
     ApiKey="$API_KEY"
 ```
 
-Creates the private bucket, the Lambda role (least privilege: `s3:GetObject`
-on `models/*` and `production/*`), the inference Lambda, the HTTP API with
+Creates the private bucket, a dedicated VPC, the ElastiCache Redis cluster,
+the Lambda role (least privilege: `s3:GetObject` on `models/*` and
+`production/*`), the inference Lambda (attached to the VPC), the HTTP API with
 routes, and the CloudWatch log group. Re-run the same command to update.
+
+Optional stack parameters: `VpcCidr` (default `10.0.0.0/16`) and
+`TrustedCacheInstanceType` (default `cache.t3.small`).
 
 ### 3. Train, then package an immutable version
 
@@ -201,8 +219,10 @@ aws apigatewayv2 update-integration --api-id <api-id> --integration-id <id> \
   duration, result, cold-start flag). URLs are logged by host only.
 - **Feedback**: MongoDB via `MONGODB_URL`; failures are dropped best-effort
   (never fails the request), matching the extension's silent-drop contract.
-- **Costs**: Lambda + HTTP API + S3 + CloudWatch only. Fits well under the
-  <500 users/day target.
+- **Trusted cache**: Redis (`REDIS_URL`, set by the stack) + MongoDB
+  `trusted_cache` collection; 6-month TTL, per-IP/URL key, graceful degradation.
+- **Costs**: Lambda + HTTP API + S3 + CloudWatch + ElastiCache (Redis). Fits
+  well under the <500 users/day target.
 - **Secrets**: never store AWS keys in code/repo. Use IAM roles. Keep
   `MONGODB_URL`/`API_KEY` in GitHub secrets (or SSM) and pass them at deploy.
 - **Local testing**: no AWS account needed - `tests/test_model_store.py`
