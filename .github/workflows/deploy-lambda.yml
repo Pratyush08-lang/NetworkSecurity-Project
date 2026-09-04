@@ -19,6 +19,18 @@ on:
         description: Model registry bucket name
         type: string
         default: networksecurity-model-registry
+      cache_instance:
+        description: ElastiCache Redis node type for the trusted-URL cache
+        type: choice
+        options:
+          - cache.t3.micro
+          - cache.t3.small
+          - cache.t3.medium
+        default: cache.t3.small
+      vpc_cidr:
+        description: CIDR block for the dedicated cache VPC (default 10.0.0.0/16)
+        type: string
+        default: 10.0.0.0/16
 
 permissions:
   contents: read
@@ -104,14 +116,42 @@ jobs:
               LambdaImageUri=${{ steps.build-image.outputs.image }} \
               ModelVersion=${{ inputs.model_version }} \
               MongodbUrl=${{ secrets.MONGODB_URL }} \
-              ApiKey=${{ secrets.API_KEY }}
+              ApiKey=${{ secrets.API_KEY }} \
+              TrustedCacheInstanceType=${{ inputs.cache_instance }} \
+              VpcCidr=${{ inputs.vpc_cidr }}
 
       - name: Print API endpoint
+        id: api-endpoint
         env:
           AWS_REGION: ${{ secrets.AWS_REGION }}
         run: |
-          aws cloudformation describe-stacks \
+          ENDPOINT=$(aws cloudformation describe-stacks \
             --stack-name network-security-inference-${{ inputs.environment }} \
             --region "$AWS_REGION" \
             --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue" \
-            --output text
+            --output text)
+          echo "endpoint=$ENDPOINT" >> "$GITHUB_OUTPUT"
+
+      - name: Post-deploy smoke test
+        env:
+          ENDPOINT: ${{ steps.api-endpoint.outputs.endpoint }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          # Health check
+          curl -fsS "$ENDPOINT/health" | grep -q '"status":"ok"' \
+            && echo "health: OK" || { echo "health check failed"; exit 1; }
+
+          # Model version endpoint (confirms Lambda is serving a model)
+          curl -fsS "$ENDPOINT/api/v1/model/version" \
+            -H "X-API-Key: $API_KEY" \
+            | grep -q '"version"' \
+            && echo "model version: OK" || { echo "model version check failed"; exit 1; }
+
+          # End-to-end prediction (well-formed verdict expected)
+          PRED=$(curl -fsS -X POST "$ENDPOINT/predict_url" \
+            -H "Content-Type: application/json" \
+            -H "X-API-Key: $API_KEY" \
+            -d '{"url":"https://example.com"}')
+          echo "$PRED" | grep -q '"risk"' \
+            && echo "prediction: OK" || { echo "prediction check failed"; exit 1; }
+          echo "smoke test passed: $PRED"
